@@ -248,6 +248,47 @@ class MonitorParserTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_unknown_source_interrupts_recovery_without_clearing_alert(self) -> None:
+        # Two consecutive healthy samples are required even after a source failure.
+        samples = [
+            ("2026-06-19T02:00:00Z", "warn", [], 0, False),
+            ("2026-06-19T02:05:00Z", "warn", ["alert"], 0, True),
+            ("2026-06-19T02:10:00Z", "ok", [], 1, True),
+            ("2026-06-19T02:15:00Z", "unknown", [], 0, True),
+            ("2026-06-19T02:20:00Z", "ok", [], 1, True),
+            ("2026-06-19T02:25:00Z", "ok", ["recover"], 2, False),
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = Store(Path(tmpdir) / "monitor.db")
+            try:
+                for timestamp, level, event_types, recoveries, active in samples:
+                    with self.subTest(timestamp=timestamp, level=level):
+                        result = self.sample_result()
+                        result.time = result.updated_at = timestamp
+                        result.level = level
+                        result.overall_status = {
+                            "warn": "degraded_performance",
+                            "ok": "operational",
+                            "unknown": "error",
+                        }[level]
+                        result.raw_score = {"warn": 75, "ok": 100, "unknown": 50}[level]
+                        if level == "unknown":
+                            result.error = "timeout"
+                            result.confidence = 0.3
+
+                        events = evaluate_transition(store, result)
+                        self.assertEqual([event["type"] for event in events], event_types)
+                        for event in events:
+                            self.assertEqual(event["service"], result.service)
+                            self.assertEqual(event["level"], level)
+                        state = store.get_state(result.service)
+                        self.assertEqual(state["level"], level)
+                        self.assertEqual(state["consec_ok"], recoveries)
+                        self.assertEqual(bool(state["alert_active"]), active)
+                        self.assertEqual(result.consecutive_recoveries, recoveries)
+            finally:
+                store.close()
+
     def test_last_run_contains_schema_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             output_dir = Path(tmpdir)
