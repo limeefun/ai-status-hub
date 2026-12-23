@@ -470,6 +470,80 @@ class MonitorParserTests(unittest.TestCase):
         self.assertEqual(result.level, "ok")
         self.assertEqual(len(result.active_incidents), 0)
 
+    def test_aws_keeps_valid_incidents_when_log_timestamps_are_unavailable(self) -> None:
+        recent = int(SAMPLE_TIME.timestamp()) - 86400
+        payload = [
+            {
+                "arn": "unrelated-ec2",
+                "date": recent,
+                "service_name": "Amazon EC2",
+                "status": "3",
+                "event_log": [{"timestamp": "unavailable", "message": "EC2 investigation"}],
+            },
+            {
+                "arn": "recent-bedrock",
+                "date": recent - 40 * 86400,
+                "service_name": "Amazon Bedrock",
+                "status": "3",
+                "event_log": [
+                    {"timestamp": str(recent + 3600), "message": "Newest valid update"},
+                    {"timestamp": 253402300800, "message": "Date is out of range"},
+                    {"message": "Date missing"},
+                    {"timestamp": recent, "message": "Older valid update"},
+                    {"timestamp": "unavailable", "message": "Date unavailable"},
+                ],
+            },
+            {
+                "arn": "fallback-sagemaker",
+                "date": str(recent),
+                "service_name": "Amazon SageMaker",
+                "status": "2",
+                "event_log": [{"message": "Update with no date"}, {"timestamp": None}],
+            },
+            {
+                "arn": "undated-lex",
+                "date": "",
+                "service_name": "Amazon Lex",
+                "status": "2",
+                "event_log": [{"timestamp": "unavailable", "message": "No date was reported"}],
+            },
+        ]
+
+        result = parse_aws_service(json.dumps(payload).encode("utf-16"), service("AWS", "aws"), SAMPLE_TIME)
+
+        self.assertEqual(result.level, "critical")
+        self.assertEqual(result.updated_at, "2026-06-18T03:00:00Z")
+        self.assertEqual(
+            [(item["id"], item["updated_at"], item["latest_message"]) for item in result.active_incidents],
+            [
+                ("recent-bedrock", "2026-06-18T03:00:00Z", "Newest valid update"),
+                ("fallback-sagemaker", "2026-06-18T02:00:00Z", "Update with no date"),
+                ("undated-lex", None, "No date was reported"),
+            ],
+        )
+
+    def test_aws_invalid_log_timestamps_do_not_disable_stale_event_filtering(self) -> None:
+        recent = int(SAMPLE_TIME.timestamp()) - 86400
+        stale = recent - 40 * 86400
+        failed_date = {"timestamp": 253402300800}
+        cases = [
+            (recent, [failed_date, {"timestamp": stale}]),
+            (stale, [failed_date, {}]),
+        ]
+        for event_date, event_log in cases:
+            with self.subTest(event_date=event_date):
+                payload = [{
+                    "date": event_date,
+                    "service_name": "Amazon Bedrock",
+                    "status": "3",
+                    "event_log": event_log,
+                }]
+
+                result = parse_aws_service(json.dumps(payload).encode(), service("AWS", "aws"), SAMPLE_TIME)
+
+                self.assertEqual(result.level, "ok")
+                self.assertEqual(result.active_incidents, [])
+
     def test_aws_filters_non_ai_services(self) -> None:
         recent_timestamp = int(SAMPLE_TIME.timestamp()) - 86400
         payload = [
