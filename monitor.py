@@ -532,11 +532,11 @@ def parse_grok_service(
 
 
 def _epoch_to_datetime(value: Any) -> Optional[datetime]:
-    if value in (None, ""):
+    if value in (None, "") or isinstance(value, bool):
         return None
     try:
         return datetime.fromtimestamp(int(value), tz=timezone.utc)
-    except Exception:
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
 
 
@@ -605,12 +605,15 @@ def parse_aws_service(raw: bytes, config: ServiceConfig, sample_time: datetime) 
         event_status = event.get("status")
         status_text = str(event_status or "").lower()
         logs = _coerce_list(event.get("event_log"))
-        latest_log = max(
-            logs,
-            key=lambda item: int(item.get("timestamp") or 0),
-            default={},
-        )
-        updated_at_dt = _epoch_to_datetime(latest_log.get("timestamp")) or _epoch_to_datetime(event.get("date"))
+        # Keep the first message if there is no dated log to order by.
+        latest_log = logs[0] if logs else {}
+        latest_log_date = None
+        for log in logs:
+            log_date = _epoch_to_datetime(log.get("timestamp"))
+            if log_date is not None and (latest_log_date is None or log_date > latest_log_date):
+                latest_log = log
+                latest_log_date = log_date
+        updated_at_dt = latest_log_date or _epoch_to_datetime(event.get("date"))
 
         if updated_at_dt and (sample_time - updated_at_dt).days > stale_cutoff_days:
             continue
